@@ -100,10 +100,13 @@ class MCPClient:
 
         tools_summary = []
         for tool in list_result.tools:
+            schema = getattr(tool, "input_schema", None)
+            if schema is None:
+                schema = getattr(tool, "inputSchema", None)
             info = {
                 "name": tool.name,
                 "description": tool.description or "",
-                "parameters": tool.inputSchema if hasattr(tool, "inputSchema") else {},
+                "parameters": schema if isinstance(schema, dict) else {},
             }
             self._discovered_tools[tool.name] = info
             tools_summary.append(info)

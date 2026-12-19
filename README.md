@@ -1,8 +1,8 @@
 # Agentic DataPilot: An MCP-Based Multi-Tool AI Agent for Data Analysis and Grounded Decision-Making
 
-> **Level 2 (L2) Agentic AI Engineering Project**  
-> **Environment:** 100% Local (Windows 11, Python 3.12, Local Ollama `llama3.2:latest`, Official Python MCP SDK)  
-> **Guarantee:** Completely offline, zero cloud endpoints, zero external API keys, zero remote inference.
+> **Level 2 (L2) Multi-MCP Agentic AI Engineering Project**  
+> **LLM:** Local Ollama (`llama3.2:latest`) — zero cloud LLM API keys  
+> **MCP Transports:** `stdio` (Sales MCP) + `Streamable HTTP` (OpenAI Docs MCP, Sandboxed Filesystem MCP, Optional GitHub MCP)
 
 ---
 
@@ -19,14 +19,22 @@
 
 ---
 
-## 2. Mandatory 100% Local-Only & Offline Guarantee
+## 2. Multi-MCP Architecture & Server Overview
 
-This project runs **entirely on your local Windows machine**:
-- **Local LLM Engine**: Powered by [Ollama](https://ollama.com/) running model `llama3.2:latest` (3.2B parameters, ~2.0 GB) on `http://127.0.0.1:11434`.
-- **Local MCP Architecture**: Communicates with an internal MCP server process over standard input/output (`stdio`), requiring no hosted MCP endpoints or remote servers.
-- **Local Data Storage**: Reads from a bundled local CSV dataset (`data/sales_data.csv`).
-- **No Cloud Dependencies**: No OpenAI, Anthropic, Gemini, or Azure APIs. No API keys, cloud databases, paid subscriptions, or telemetry.
-- **Strict Isolation**: Runs completely isolated in its own workspace; never touches or modifies any other project.
+Agentic DataPilot connects a single orchestrating agent (`DataPilotAgent`) via `MultiMCPManager` (`mcp_server/manager.py`) to multiple MCP servers across `stdio` and `streamable-http` transports:
+
+1. **Sales Analytics MCP (`sales_mcp` — `stdio`)**:
+   - Module: `mcp_server/server.py` (auto-launched by `MultiMCPManager`).
+   - Tools: `get_sales_data`, `calculate_metrics`, `compare_periods`.
+2. **OpenAI Documentation MCP (`openai_docs_mcp` — `streamable-http`)**:
+   - Endpoint: `https://developers.openai.com/mcp` (no OpenAI API key required; local Ollama remains the LLM).
+   - Tools discovered dynamically via `list_tools()` (e.g. `search_openai_docs`, `list_openai_docs`, `fetch_openai_doc`, `list_api_endpoints`, `get_openapi_spec`).
+3. **Filesystem Reports MCP (`filesystem_mcp` — `streamable-http`)**:
+   - Module: `mcp_server/filesystem_server.py` running at `http://127.0.0.1:8001/mcp`.
+   - Tools: `list_files`, `read_file`, `write_file`.
+   - Strictly sandboxed to `generated_reports/` with path traversal protection and overwrite confirmation.
+4. **Optional GitHub MCP (`github_mcp` — `streamable-http`)**:
+   - Endpoint: `https://api.githubcopilot.com/mcp/` (enabled automatically when `GITHUB_TOKEN` or `GITHUB_PERSONAL_ACCESS_TOKEN` is set in the environment; safely skipped otherwise).
 
 ---
 
@@ -213,52 +221,45 @@ You should see `llama3.2:latest` listed.
 
 > **💡 Windows PowerShell Tip:** You can either activate the virtual environment or run directly via `.\.venv\Scripts\`.
 
+### Start the Streamable HTTP Filesystem MCP Server (Terminal 1)
+```powershell
+.\.venv\Scripts\python.exe -m mcp_server.filesystem_server
+```
+*(Starts on `http://127.0.0.1:8001/mcp`, sandboxed to `generated_reports/`. The Sales MCP server is launched automatically over `stdio` by `MultiMCPManager`, and OpenAI Documentation MCP is accessed over Streamable HTTP at `https://developers.openai.com/mcp`.)*
+
 ### Option 1: Run the Automated Pytest Suite
-Execute all 43 unit, integration, decision, verification, and reliability tests:
+Execute all unit, integration, multi-MCP, filesystem security, agent decision, verification, UI, and reliability tests:
 
 ```powershell
-# Directly without script activation (Recommended):
-.\.venv\Scripts\pytest -v
-
-# Or after activating the venv:
-pytest -v
+.\.venv\Scripts\pytest.exe -v
 ```
-**Expected Output:** `91 passed in ~32s`.
 
 ---
 
-### Option 2: Run the Live Command-Line Demonstration
-Run the live end-to-end demonstration exercising both the benchmark core question and the zero-baseline edge case:
+### Option 2: Run the Live Command-Line Multi-MCP Demonstration
+With Ollama and `filesystem_server` running:
 
 ```powershell
-# Directly without script activation:
 .\.venv\Scripts\python.exe demo.py
-
-# Or after activating the venv:
-python demo.py
 ```
-This prints the complete execution trace, tool arguments, observations, and grounding verification scores in real time, and saves the markdown transcript to `demo_transcript.md`.
+This executes all 4 example workflows (Sales Analysis, Save Sales Report, Documentation Research, and Full Multi-MCP Workflow) and saves the trace to `demo_transcript.md`.
 
 ---
 
-### Option 3: Launch the Streamlit Web Application
-Launch the rich interactive web interface:
+### Option 3: Launch the Streamlit Web Application (Terminal 2)
+Launch the interactive web interface:
 
 ```powershell
-# Directly without script activation:
 .\.venv\Scripts\streamlit.exe run app.py
-
-# Or after activating the venv:
-streamlit run app.py
 ```
 Open your browser to: **`http://localhost:8501`**.
 
 #### Streamlit Features:
-- **Discovered Tools Sidebar**: Displays dynamically discovered MCP tools and schemas.
-- **1-Click Benchmark Buttons**: Instantly pre-populate test scenarios.
-- **Visual Step-by-Step Execution Trace**: Inspect rationales, tool calls, JSON arguments, and observations.
-- **Deterministic Verification Card**: See the green **VERIFIED** badge, 100% confidence score, and checked numbers.
-- **Raw Evidence Store**: Expandable raw structured dataset facts collected during execution.
+- **MCP Server Connections Table**: View server names, transports (`stdio` / `streamable-http`), connection status, and discovered tool counts.
+- **Available MCP Tools (Grouped by Server)**: Inspect dynamically discovered tools and parameter schemas per server.
+- **Multi-MCP Workflow Buttons**: 1-click buttons for Examples 1–4 and existing sales benchmark scenarios.
+- **Multi-MCP Execution Trace**: Step number, server used, tool called, input arguments, execution result, and success/failure status.
+- **Destructive Action Confirmation**: Prompts for explicit confirmation before overwriting an existing report in `generated_reports/`.
 
 ---
 

@@ -66,6 +66,9 @@ class ExecutionStep(BaseModel):
 
     step_number: int
     decision: AgentDecision
+    server_name: Optional[str] = None
+    transport: Optional[str] = None
+    original_tool_name: Optional[str] = None
     tool_result: Optional[Dict[str, Any]] = None
     observation_summary: Optional[str] = None
     is_error: bool = False
@@ -78,16 +81,19 @@ class AgentResponse(BaseModel):
     status: Literal[
         "completed",
         "clarification_needed",
+        "confirmation_required",
         "max_iterations_reached",
         "error",
         "unverified",
     ]
     final_answer: Optional[str] = None
     clarification_needed: Optional[str] = None
+    pending_confirmation: Optional[Dict[str, Any]] = None
     steps: List[ExecutionStep] = Field(default_factory=list)
     total_iterations: int = 0
     verification: Optional[Dict[str, Any]] = None
     evidence_summary: Optional[str] = None
+    server_statuses: List[Dict[str, Any]] = Field(default_factory=list)
     error_message: Optional[str] = None
 
 
@@ -135,4 +141,56 @@ def extract_requested_product(query: Optional[str]) -> Optional[str]:
                     return candidate
 
     return None
+
+
+def extract_report_filename(query: Optional[str]) -> Optional[str]:
+    """Extract an explicit report filename (e.g. October_Report.md) from query if present."""
+    if not query:
+        return None
+    import re
+    m = re.search(r'([A-Za-z0-9_\-\.]+\.(?:md|txt|json|csv))', query, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def detect_query_intents(query: Optional[str]) -> Dict[str, Any]:
+    """Detect sales, documentation, and filesystem intents for multi-MCP routing."""
+    import re
+    q = (query or "").strip()
+    q_lower = q.lower()
+
+    docs_needed = bool(
+        re.search(
+            r'\b(documentation|docs|official\s+(?:technical\s+)?doc(?:s|umentation)?|api\s+doc(?:s|umentation)?|search\s+docs)\b'
+            r'|\bexplain\b.*\b(?:using|from|with)\b.*\bdoc',
+            q_lower,
+        )
+    )
+    save_report_needed = bool(
+        re.search(
+            r'\b(save|write|export|store|create)\b.*\b(report|file|markdown|\.md|\.txt|\.json|generated_reports)\b'
+            r'|\bsave\s+(?:it\s+|the\s+\w+\s+)?as\b',
+            q_lower,
+        )
+    )
+    list_files_needed = bool(
+        re.search(r'\b(list|show|what)\b.*\b(files|reports)\b.*\b(saved|generated_reports|directory|folder)\b', q_lower)
+    )
+    read_file_needed = bool(
+        re.search(r'\b(read|open|show|inspect|contents?\s+of)\b.*\b(\.md|\.txt|\.json|report)\b', q_lower)
+    ) and not save_report_needed
+    sales_needed = bool(
+        re.search(
+            r'\b(sales|revenue|orders?|units|product|october|september|november|growth|compare|rank|highest|lowest|top|profit|margin)\b',
+            q_lower,
+        )
+    )
+
+    return {
+        "docs_needed": docs_needed,
+        "save_report_needed": save_report_needed,
+        "list_files_needed": list_files_needed,
+        "read_file_needed": read_file_needed,
+        "sales_needed": sales_needed,
+        "target_filename": extract_report_filename(query),
+    }
 

@@ -1,7 +1,12 @@
-"""End-to-End Live Demonstration Runner for Agentic DataPilot.
+"""End-to-End Multi-MCP Live Demonstration Runner for Agentic DataPilot.
 
-Executes genuine local MCP server tool discovery and invocation,
-orchestrated by the local Ollama LLM (llama3.2:latest), with deterministic
+Executes genuine multi-MCP server tool discovery and invocation across:
+- Sales MCP (stdio)
+- OpenAI Documentation MCP (Streamable HTTP)
+- Filesystem MCP (Streamable HTTP, sandboxed to generated_reports/)
+- Optional GitHub MCP (Streamable HTTP, if GITHUB_TOKEN is configured)
+
+Orchestrated by the local Ollama LLM (llama3.2:latest) with deterministic
 answer verification and grounding.
 """
 
@@ -22,7 +27,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from agent.core import DataPilotAgent
 from agent.llm import OllamaLLM
-from mcp_server.client import MCPClient
+from mcp_server.manager import MultiMCPManager
 
 
 async def run_scenario(
@@ -46,17 +51,16 @@ async def run_scenario(
     log(f"\nSTATUS: {response.status.upper()}")
     log(f"TOTAL ITERATIONS: {response.total_iterations}")
 
-    log("\n--- AGENT EXECUTION TRACE ---")
+    log("\n--- MULTI-MCP EXECUTION TRACE ---")
     for step in response.steps:
         dec = step.decision
-        log(f"\n[Step {step.step_number}] Action: {dec.action.upper()}")
+        log(f"\n[Step {step.step_number}] Action: {dec.action.upper()} | Status: {'FAILED' if step.is_error else 'SUCCESS'}")
         log(f"  Rationale: {dec.rationale}")
         if dec.action == "call_tool":
+            log(f"  Server: {step.server_name} ({step.transport})")
             log(f"  Tool Name: {dec.tool_name}")
             log(f"  Tool Args: {dec.tool_args}")
             log(f"  Observation: {step.observation_summary}")
-            if step.is_error:
-                log("  Flag: [ERROR/WARNING]")
 
     log("\n--- VERIFICATION RESULT ---")
     if response.verification:
@@ -73,15 +77,14 @@ async def run_scenario(
         log("  No verification record generated.")
 
     log("\n--- FINAL ANSWER ---")
-    log(response.final_answer or "No final answer produced.")
+    log(response.final_answer or response.clarification_needed or "No final answer produced.")
     log("\n" + "=" * 80 + "\n")
 
 
 async def main():
     transcript: list[str] = [
-        "# Agentic DataPilot: Genuine End-to-End Live Demonstration Transcript",
-        "**Date & Time:** 2026-10-26",
-        "**Environment:** 100% Local (Windows, Ollama llama3.2:latest, Official Python MCP SDK stdio transport)",
+        "# Agentic DataPilot: Multi-MCP End-to-End Live Demonstration Transcript",
+        "**Environment:** Local Ollama (`llama3.2:latest`) + Multi-MCP (`stdio` + `streamable-http`)",
         "\n",
     ]
 
@@ -91,37 +94,55 @@ async def main():
         print("ERROR: Local Ollama daemon is not running on http://127.0.0.1:11434. Please start it with 'ollama serve'.")
         sys.exit(1)
 
-    print("Starting genuine local MCP Client & Server over stdio transport...")
-    async with MCPClient() as mcp_client:
-        tools = mcp_client.get_tool_definitions()
-        print(f"Discovered {len(tools)} MCP Tools:")
-        for t in tools:
-            print(f" - {t['name']}: {t['description']}")
+    print("Connecting MultiMCPManager across Sales (stdio), OpenAI Docs (HTTP), and Filesystem (HTTP)...")
+    async with MultiMCPManager() as manager:
+        statuses = manager.get_server_statuses()
+        print("MCP Server Connections:")
+        transcript.append("### MCP Server Connections:")
+        for s in statuses:
+            line = f"- **{s['display_name']}** (`{s['transport']}`): `{s['status']}` — {s['tool_count']} tool(s)"
+            print(f" {line}")
+            transcript.append(line)
 
-        transcript.append(f"### Discovered MCP Tools ({len(tools)}):")
+        tools = manager.get_tool_definitions()
+        print(f"\nDiscovered {len(tools)} Total MCP Tools:")
+        transcript.append(f"\n### Discovered MCP Tools ({len(tools)}):")
         for t in tools:
-            transcript.append(f"- **`{t['name']}`**: {t['description']}")
+            t_line = f"- **[{t['server_name']}] `{t['name']}`**: {t['description'][:120]}"
+            print(f" {t_line}")
+            transcript.append(t_line)
         transcript.append("\n")
 
-        agent = DataPilotAgent(mcp_client=mcp_client, llm=llm)
+        agent = DataPilotAgent(mcp_client=manager, llm=llm)
 
-        # Scenario 1: Required Benchmark Question
         await run_scenario(
             agent=agent,
-            query="Which product generated the highest revenue in October, and what was its percentage revenue growth compared with September?",
-            scenario_title="Scenario 1: Benchmark Core Question (Top Product & Period Growth)",
+            query="Find October's total revenue and highest-revenue product.",
+            scenario_title="Example 1: Sales Analysis (Sales MCP)",
             transcript_lines=transcript,
         )
 
-        # Scenario 2: Partial Data / Zero-Baseline Edge Case
         await run_scenario(
             agent=agent,
-            query="What was the revenue and percentage growth for SolarKey Mechanical Keyboard between September and October 2024?",
-            scenario_title="Scenario 2: Zero-Baseline Growth Edge Case",
+            query="Analyse October sales and save the report as October_Report.md.",
+            scenario_title="Example 2: Save Sales Report (Sales MCP + Filesystem MCP)",
             transcript_lines=transcript,
         )
 
-    # Save transcript to file
+        await run_scenario(
+            agent=agent,
+            query="Explain Pandas aggregation using official technical documentation.",
+            scenario_title="Example 3: Documentation Research (OpenAI Documentation MCP)",
+            transcript_lines=transcript,
+        )
+
+        await run_scenario(
+            agent=agent,
+            query="Analyse October sales, explain Pandas aggregation using documentation, and save the complete report.",
+            scenario_title="Example 4: Multi-MCP Workflow (Sales + Documentation + Filesystem)",
+            transcript_lines=transcript,
+        )
+
     out_file = PROJECT_ROOT / "demo_transcript.md"
     out_file.write_text("\n".join(transcript), encoding="utf-8")
     print(f"\nLive demonstration completed successfully. Transcript saved to: {out_file}")

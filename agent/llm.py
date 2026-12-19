@@ -8,7 +8,12 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from config import DEFAULT_MODEL, OLLAMA_BASE_URL, OLLAMA_TIMEOUT_SECONDS
-from agent.schemas import AgentDecision, ExecutionStep, extract_requested_product
+from agent.schemas import (
+    AgentDecision,
+    ExecutionStep,
+    detect_query_intents,
+    extract_requested_product,
+)
 
 
 class OllamaUnavailableError(RuntimeError):
@@ -47,10 +52,14 @@ class OllamaLLM:
         tools_desc = []
         for t in tools:
             name = t.get("name", "unknown")
-            desc = t.get("description", "")
+            desc = (t.get("description") or "").strip()
+            if len(desc) > 180:
+                desc = desc[:177] + "..."
             params = t.get("parameters", {}).get("properties", {})
             param_list = ", ".join(f"{p}: {info.get('type', 'any')}" for p, info in params.items())
-            tools_desc.append(f"- {name}({param_list}): {desc}")
+            srv = t.get("server_name")
+            srv_tag = f" [server: {srv}]" if srv else ""
+            tools_desc.append(f"- {name}({param_list}){srv_tag}: {desc}")
 
         tools_block = "\n".join(tools_desc)
 
@@ -58,8 +67,9 @@ class OllamaLLM:
         for step in history:
             dec = step.decision
             if dec.action == "call_tool":
+                srv_note = f" (server: {step.server_name})" if step.server_name else ""
                 history_lines.append(
-                    f"Step {step.step_number}: Called tool '{dec.tool_name}' with args {json.dumps(dec.tool_args)}."
+                    f"Step {step.step_number}: Called tool '{dec.tool_name}'{srv_note} with args {json.dumps(dec.tool_args)}."
                 )
                 if step.observation_summary:
                     history_lines.append(f"  Observation: {step.observation_summary}")
@@ -70,12 +80,91 @@ class OllamaLLM:
             else "No tools have been called yet."
         )
 
-        growth_needed = any(w in user_query.lower() for w in ["growth", "compare", "percentage"])
-        called_compare = any(s.decision.tool_name == "compare_periods" for s in history if s.decision.action == "call_tool")
-
         q_lower = user_query.lower()
+        intents = detect_query_intents(user_query)
+        docs_needed = intents["docs_needed"]
+        save_report_needed = intents["save_report_needed"]
+        list_files_needed = intents["list_files_needed"]
+        read_file_needed = intents["read_file_needed"]
+        sales_needed = intents["sales_needed"]
+        target_filename = intents["target_filename"]
+
+        def _base(name: Optional[str]) -> str:
+            return (name or "").split("__", 1)[-1]
+
+        doc_tool_names = {
+            t["name"]
+            for t in tools
+            if t.get("server_name") == "openai_docs_mcp"
+            or "docs" in (t.get("server_name") or "").lower()
+            or _base(t.get("name")) in {
+                "search_openai_docs", "list_openai_docs", "fetch_openai_doc",
+                "list_api_endpoints", "get_openapi_spec",
+            }
+        }
+        doc_search_tool = next(
+            (t["name"] for t in tools if "search" in _base(t.get("name")).lower() and t["name"] in doc_tool_names),
+            next(iter(sorted(doc_tool_names)), "search_openai_docs"),
+        )
+        write_tool = next(
+            (t["name"] for t in tools if _base(t.get("name")) == "write_file"),
+            "write_file",
+        )
+        list_files_tool = next(
+            (t["name"] for t in tools if _base(t.get("name")) == "list_files"),
+            "list_files",
+        )
+        read_file_tool = next(
+            (t["name"] for t in tools if _base(t.get("name")) == "read_file"),
+            "read_file",
+        )
+
+        called_sales = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base(s.decision.tool_name) in {"calculate_metrics", "get_sales_data", "compare_periods"}
+            for s in history
+        )
+        called_docs = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and (
+                s.decision.tool_name in doc_tool_names
+                or _base(s.decision.tool_name) in {
+                    "search_openai_docs", "list_openai_docs", "fetch_openai_doc",
+                    "list_api_endpoints", "get_openapi_spec",
+                }
+            )
+            for s in history
+        )
+        called_write_success = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base(s.decision.tool_name) == "write_file"
+            for s in history
+        )
+        called_list_files = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base(s.decision.tool_name) == "list_files"
+            for s in history
+        )
+        called_read_file = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base(s.decision.tool_name) == "read_file"
+            for s in history
+        )
+
+        all_non_sales_done = (
+            (not docs_needed or called_docs)
+            and (not save_report_needed or called_write_success)
+            and (not list_files_needed or called_list_files)
+            and (not read_file_needed or called_read_file)
+        )
+
         growth_needed = any(w in q_lower for w in ["growth", "compare", "percentage"])
-        called_compare = any(s.decision.tool_name == "compare_periods" for s in history if s.decision.action == "call_tool")
+        called_compare = any(_base(s.decision.tool_name) == "compare_periods" for s in history if s.decision.action == "call_tool")
 
         profit_or_cost_needed = bool(
             re.search(r'\b(profit\s*margin|profit|margin|costs?|cogs|expenses?|net\s*income)\b', q_lower)
@@ -111,14 +200,14 @@ class OllamaLLM:
                 "what was the revenue", "what was the total", "revenue in", "sales in"
             ]
         ) and not growth_needed and not ranking_needed and not profit_or_cost_needed and not specific_prod_needed
-        called_calc = any(s.decision.tool_name == "calculate_metrics" for s in history if s.decision.action == "call_tool")
+        called_calc = any(_base(s.decision.tool_name) == "calculate_metrics" for s in history if s.decision.action == "call_tool")
         observed_rankings = any(
-            s.decision.tool_name == "calculate_metrics" and ("Product rankings:" in (s.observation_summary or "") or "Lowest product:" in (s.observation_summary or "") or "Top product:" in (s.observation_summary or ""))
+            _base(s.decision.tool_name) == "calculate_metrics" and ("Product rankings:" in (s.observation_summary or "") or "Lowest product:" in (s.observation_summary or "") or "Top product:" in (s.observation_summary or ""))
             for s in history
             if s.decision.action == "call_tool"
         )
         observed_total_rev = any(
-            s.decision.tool_name in ["calculate_metrics", "get_sales_data"]
+            _base(s.decision.tool_name) in ["calculate_metrics", "get_sales_data"]
             and ("Total revenue: $" in (s.observation_summary or ""))
             for s in history
             if s.decision.action == "call_tool"
@@ -139,13 +228,42 @@ class OllamaLLM:
                 "\n✅ SYNTHESIS MODE - TOOLS ARE DISABLED: All necessary evidence has already been retrieved. "
                 "You MUST choose action='final_answer' and state the grounded answer from the observations above."
             )
-        elif called_compare:
+        elif sales_needed and not called_sales and not (rank_all_needed or lowest_needed or top_needed or total_rev_needed or specific_prod_needed or profit_or_cost_needed):
+            checklist_parts.append(
+                "\n💡 NEXT REQUIRED STEP (1 - SALES MCP): Call 'calculate_metrics' with the date range "
+                "(e.g. {\"start_date\": \"2024-10-01\", \"end_date\": \"2024-10-31\"}) without a product filter. "
+                "Do NOT use a server name as tool_name; tool_name MUST be 'calculate_metrics'."
+            )
+        elif docs_needed and not called_docs and (not sales_needed or called_sales):
+            checklist_parts.append(
+                f"\n💡 NEXT REQUIRED STEP (DOCUMENTATION MCP): Sales data is complete (do NOT call calculate_metrics again). "
+                f"Now call tool_name='{doc_search_tool}' (exact tool name, NOT the server name) with args e.g. "
+                f"{{\"query\": \"pandas aggregation\"}} to retrieve official technical documentation."
+            )
+        elif save_report_needed and not called_write_success and (not sales_needed or called_sales) and (not docs_needed or called_docs):
+            fname_hint = target_filename or "October_Report.md"
+            checklist_parts.append(
+                f"\n💡 NEXT REQUIRED STEP (FILESYSTEM MCP): All research is complete (do NOT re-call sales or docs tools). "
+                f"Now call tool_name='{write_tool}' with filename='{fname_hint}' and set 'content' to a complete, "
+                f"well-structured Markdown report containing the exact verified revenue figures, product rankings, "
+                f"and Pandas aggregation documentation findings from the observations above."
+            )
+        elif list_files_needed and not called_list_files:
+            checklist_parts.append(
+                f"\n💡 RECOMMENDED ACTION: Call '{list_files_tool}' to list the saved report files inside generated_reports/."
+            )
+        elif read_file_needed and not called_read_file:
+            fname_hint = target_filename or "October_Report.md"
+            checklist_parts.append(
+                f"\n💡 RECOMMENDED ACTION: Call '{read_file_tool}' with filename='{fname_hint}' to read the saved file."
+            )
+        elif all_non_sales_done and called_compare:
             checklist_parts.append(
                 "\n✅ ALL REQUIRED TOOLS HAVE BEEN EXECUTED: You have already called 'compare_periods' and retrieved all required metrics.\n"
                 "You MUST NOT call any more tools.\n"
                 "Your NEXT action MUST be: action='final_answer' stating the revenue and percentage growth from the observations above."
             )
-        elif rank_all_needed and observed_rankings:
+        elif all_non_sales_done and rank_all_needed and observed_rankings:
             checklist_parts.append(
                 "\n✅ ALL PRODUCT RANKINGS HAVE BEEN RETRIEVED: You have already executed 'calculate_metrics' and observed the complete product rankings above.\n"
                 "You MUST NOT call any more tools.\n"
@@ -157,7 +275,7 @@ class OllamaLLM:
                 "call 'calculate_metrics' with the date range (e.g. start_date='2024-10-01', end_date='2024-10-31') and DO NOT specify a product filter (do NOT pass 'all_products'). "
                 "It calculates total revenue for all products and reports the complete rankings from highest to lowest."
             )
-        elif not growth_needed and (lowest_needed or top_needed) and observed_rankings:
+        elif all_non_sales_done and not growth_needed and (lowest_needed or top_needed) and observed_rankings:
             checklist_parts.append(
                 "\n✅ ALL REQUIRED RANKINGS HAVE BEEN RETRIEVED: You have already executed 'calculate_metrics' and observed the full product rankings and lowest/top products above.\n"
                 "You MUST NOT call any more tools.\n"
@@ -169,7 +287,7 @@ class OllamaLLM:
                 "call 'calculate_metrics' with the date range (e.g. start_date='2024-10-01', end_date='2024-10-31') and DO NOT specify a product filter. "
                 "It calculates total revenue for all products and reports full rankings as well as the top and lowest revenue products."
             )
-        elif total_rev_needed and observed_total_rev:
+        elif all_non_sales_done and total_rev_needed and observed_total_rev:
             checklist_parts.append(
                 "\n✅ TOTAL REVENUE HAS BEEN RETRIEVED: You have already executed 'calculate_metrics' and observed the total revenue in the observations above.\n"
                 "You HAVE sufficient evidence to answer the user's question directly. You MUST NOT call any more tools (do NOT call calculate_metrics or get_sales_data again).\n"
@@ -180,7 +298,7 @@ class OllamaLLM:
                 "\n💡 RECOMMENDED ACTION: For total revenue questions across all products, call 'calculate_metrics' with the date range (e.g. start_date='2024-10-01', end_date='2024-10-31') and DO NOT specify a product filter. "
                 "It directly calculates and returns total revenue across all products."
             )
-        elif specific_prod_needed and (called_calc or any(s.decision.action == "call_tool" for s in history)):
+        elif all_non_sales_done and specific_prod_needed and (called_calc or any(s.decision.action == "call_tool" for s in history)):
             checklist_parts.append(
                 f"\n✅ PRODUCT DATA HAS BEEN RETRIEVED: You have executed a tool for '{target_product}'.\n"
                 f"Check the observations above: if '{target_product}' has sales records, state its exact verified revenue. "
@@ -214,6 +332,10 @@ class OllamaLLM:
                 "\n⚠️ CRITICAL REQUIREMENT: You have NOT yet called 'compare_periods'.\n"
                 "You CANNOT call 'final_answer' yet because you do not have verified percentage growth data.\n"
                 "Your NEXT action MUST be: action='call_tool', tool_name='compare_periods' with the product identified from Step 1 or the query."
+            )
+        elif all_non_sales_done and ((sales_needed and called_sales) or docs_needed or save_report_needed or list_files_needed or read_file_needed) and history:
+            checklist_parts.append(
+                "\n✅ ALL REQUESTED MCP TOOLS HAVE COMPLETED: Summarize the verified results, documentation findings, and saved file path/bytes in action='final_answer'."
             )
 
         checklist_reminder = "\n".join(checklist_parts)
@@ -255,6 +377,12 @@ RECOMMENDED WORKFLOWS:
    Step 1: Call calculate_metrics(start_date="2024-10-01", end_date="2024-10-31") without a product filter.
    Step 2: Read the total revenue directly from the observation (e.g. "Total revenue: $139,200.00 across 12 orders.") and immediately call final_answer with the verified total revenue.
    DO NOT call get_sales_data or repeat calculate_metrics.
+
+4. For Multi-MCP Workflows (Sales + Documentation + Filesystem):
+   - Documentation lookup: Use the discovered documentation search/fetch tools (e.g. search_openai_docs, fetch_openai_doc) to retrieve real technical documentation before explaining technical concepts.
+   - Saving reports: Use the Filesystem MCP tool 'write_file' (with filename like "October_Report.md" and Markdown content) to save reports inside generated_reports/. Never claim a file was saved unless write_file succeeded.
+   - Combined requests (e.g. "Analyse October sales, explain Pandas aggregation using documentation, and save the complete report"):
+     Execute Sales MCP (calculate_metrics) -> Documentation MCP (search_openai_docs / fetch_openai_doc) -> Filesystem MCP (write_file) -> final_answer.
 
 EXAMPLE WORKFLOW:
 User: "Which product generated the highest revenue in October, and what was its percentage revenue growth compared with September?"
@@ -377,15 +505,59 @@ You MUST respond ONLY with a valid JSON object matching this schema:
             parts = [f"{str(k).replace('_', ' ').title()}: {v}" for k, v in data["answer"].items()]
             data["answer"] = ". ".join(parts)
 
+        # Multi-MCP intent checks so sales-only shortcuts never skip required doc/filesystem steps
+        intents = detect_query_intents(user_query)
+        docs_needed = intents["docs_needed"]
+        save_report_needed = intents["save_report_needed"]
+        list_files_needed = intents["list_files_needed"]
+        read_file_needed = intents["read_file_needed"]
+
+        def _base_name(name: Optional[str]) -> str:
+            return (name or "").split("__", 1)[-1]
+
+        called_docs = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base_name(s.decision.tool_name) in {
+                "search_openai_docs", "list_openai_docs", "fetch_openai_doc",
+                "list_api_endpoints", "get_openapi_spec",
+            }
+            for s in history
+        )
+        called_write_success = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base_name(s.decision.tool_name) == "write_file"
+            for s in history
+        )
+        called_list_files = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base_name(s.decision.tool_name) == "list_files"
+            for s in history
+        )
+        called_read_file = any(
+            s.decision.action == "call_tool"
+            and not s.is_error
+            and _base_name(s.decision.tool_name) == "read_file"
+            for s in history
+        )
+        all_non_sales_done = (
+            (not docs_needed or called_docs)
+            and (not save_report_needed or called_write_success)
+            and (not list_files_needed or called_list_files)
+            and (not read_file_needed or called_read_file)
+        )
+
         # Defensive routing: If user query requested percentage growth/comparison and compare_periods
         # was not yet called, ensure compare_periods is executed before final_answer
         growth_needed = any(w in user_query.lower() for w in ["growth", "compare", "percentage"])
-        called_compare = any(s.decision.tool_name == "compare_periods" for s in history if s.decision.action == "call_tool")
+        called_compare = any(_base_name(s.decision.tool_name) == "compare_periods" for s in history if s.decision.action == "call_tool")
         if growth_needed and not called_compare and history:
             should_redirect = (data.get("action") == "final_answer") or (
                 data.get("action") == "call_tool"
-                and data.get("tool_name") in ["get_sales_data", "calculate_metrics"]
-                and any(s.decision.tool_name in ["get_sales_data", "calculate_metrics"] for s in history)
+                and _base_name(data.get("tool_name")) in ["get_sales_data", "calculate_metrics"]
+                and any(_base_name(s.decision.tool_name) in ["get_sales_data", "calculate_metrics"] for s in history)
             )
             if should_redirect:
                 top_prod = None
@@ -403,7 +575,7 @@ You MUST respond ONLY with a valid JSON object matching this schema:
                 # Priority 3: Top product from observation summary
                 if not top_prod:
                     for s in history:
-                        if s.decision.tool_name in ["calculate_metrics", "get_sales_data"] and s.observation_summary:
+                        if _base_name(s.decision.tool_name) in ["calculate_metrics", "get_sales_data"] and s.observation_summary:
                             m = re.search(r"(?:top product:\s*['\"]|products included:\s*\[['\"])([^'\"]+)", s.observation_summary, re.IGNORECASE)
                             if m:
                                 top_prod = m.group(1).strip()
@@ -426,11 +598,11 @@ You MUST respond ONLY with a valid JSON object matching this schema:
                     data["rationale"] = f"Proceeding to compare revenue and growth for {top_prod} between September and October before final answer."
 
         # If compare_periods has executed and model tries to re-call tools or clarify, conclude with final_answer
-        if called_compare and data.get("action") in ["call_tool", "clarify"]:
+        if all_non_sales_done and called_compare and data.get("action") in ["call_tool", "clarify"]:
             comp_obs = None
             prod_name = None
             for s in history:
-                if s.decision.tool_name == "compare_periods" and s.observation_summary:
+                if _base_name(s.decision.tool_name) == "compare_periods" and s.observation_summary:
                     comp_obs = s.observation_summary
                     if s.decision.tool_args:
                         prod_name = s.decision.tool_args.get("product")
@@ -446,7 +618,7 @@ You MUST respond ONLY with a valid JSON object matching this schema:
             w in user_query.lower() for w in ["lowest", "least", "bottom", "worst", "smallest", "minimum", "top", "highest", "best", "most", "rank"]
         )
         observed_rankings = any(
-            s.decision.tool_name == "calculate_metrics"
+            _base_name(s.decision.tool_name) == "calculate_metrics"
             and (
                 "Product rankings:" in (s.observation_summary or "")
                 or "Lowest product:" in (s.observation_summary or "")
@@ -455,12 +627,12 @@ You MUST respond ONLY with a valid JSON object matching this schema:
             for s in history
             if s.decision.action == "call_tool"
         )
-        if not growth_needed and ranking_needed and observed_rankings and data.get("action") in ["call_tool", "clarify"]:
+        if all_non_sales_done and not growth_needed and ranking_needed and observed_rankings and data.get("action") in ["call_tool", "clarify"]:
             low_match = None
             top_match = None
             rev_match = None
             for s in history:
-                if s.decision.tool_name == "calculate_metrics" and s.observation_summary:
+                if _base_name(s.decision.tool_name) == "calculate_metrics" and s.observation_summary:
                     m_low = re.search(r"Lowest product:\s*'([^']+)'(?:\s*with\s*\$([0-9,.]+)\s*revenue)?", s.observation_summary)
                     if m_low:
                         low_match = m_low.group(1)
@@ -490,16 +662,16 @@ You MUST respond ONLY with a valid JSON object matching this schema:
         ) and not growth_needed and not ranking_needed and not target_prod_check
 
         observed_total_rev = any(
-            s.decision.tool_name in ["calculate_metrics", "get_sales_data"]
+            _base_name(s.decision.tool_name) in ["calculate_metrics", "get_sales_data"]
             and ("Total revenue: $" in (s.observation_summary or ""))
             for s in history
             if s.decision.action == "call_tool"
         )
-        if total_rev_needed and observed_total_rev and data.get("action") in ["call_tool", "clarify"]:
+        if all_non_sales_done and total_rev_needed and observed_total_rev and data.get("action") in ["call_tool", "clarify"]:
             tot_rev_str = None
             orders_str = None
             for s in history:
-                if s.decision.tool_name in ["calculate_metrics", "get_sales_data"] and s.observation_summary:
+                if _base_name(s.decision.tool_name) in ["calculate_metrics", "get_sales_data"] and s.observation_summary:
                     m_tot = re.search(r"Total revenue:\s*\$([0-9,.]+)(?:\s*across\s*(\d+)\s*orders)?", s.observation_summary)
                     if m_tot:
                         tot_rev_str = m_tot.group(1)
@@ -527,7 +699,7 @@ You MUST respond ONLY with a valid JSON object matching this schema:
         tool_args = data.get("tool_args") or {}
         if isinstance(tool_args, dict):
             cleaned_args = {}
-            # Map aliases
+            # Map aliases for sales tools
             if "product_name" in tool_args and "product" not in tool_args:
                 tool_args["product"] = tool_args.pop("product_name")
 
@@ -538,22 +710,42 @@ You MUST respond ONLY with a valid JSON object matching this schema:
                     tool_args["start_date"] = parts[0]
                     tool_args["end_date"] = parts[1]
 
+            date_keys = {"start_date", "end_date", "period_a_start", "period_a_end", "period_b_start", "period_b_end"}
+            sales_filter_keys = {"product", "csv_path"} | date_keys
+
             for k, v in tool_args.items():
                 if isinstance(v, str):
                     v_str = v.strip()
-                    if v_str.lower() in [
+                    if k in sales_filter_keys and v_str.lower() in [
                         "product_name", "none", "all", "null", "*", "",
                         "all_products", "all products", "all_product", "every_product",
                         "rank_all_products", "rank all products", "everything", "products"
                     ]:
-                        continue  # Omit dummy or aggregate placeholder strings
-                    # Year correction if user query didn't specify an old year but LLM defaulted to 2022/2023
-                    if ("2024" in user_query or not any(y in user_query for y in ["2020", "2021", "2022", "2023"])) and any(v_str.startswith(y) for y in ["2022-", "2023-", "2021-"]):
+                        continue  # Omit dummy or aggregate placeholder strings on sales filters
+                    # Year correction only for sales date fields if LLM defaulted to 2021/2022/2023
+                    if k in date_keys and ("2024" in user_query or not any(y in user_query for y in ["2020", "2021", "2022", "2023"])) and any(v_str.startswith(y) for y in ["2022-", "2023-", "2021-"]):
                         v_str = "2024-" + v_str[5:]
-                    cleaned_args[k] = v_str
+                    cleaned_args[k] = v_str if k != "content" else v
                 else:
                     cleaned_args[k] = v
             data["tool_args"] = cleaned_args
+
+        # Resolve tool_name against registered tools if unambiguous, or recover from server-name confusion
+        if data.get("action") == "call_tool" and data.get("tool_name") and tools:
+            t_name = str(data["tool_name"]).strip()
+            registered_names = {t.get("name") for t in tools}
+            if t_name not in registered_names:
+                matches = [
+                    t["name"] for t in tools
+                    if t.get("original_name") == t_name or t.get("name", "").split("__", 1)[-1] == t_name
+                ]
+                if len(matches) == 1:
+                    data["tool_name"] = matches[0]
+                else:
+                    # If small LLM accidentally emitted a server name (e.g. "openai_docs_mcp" or "filesystem_mcp")
+                    srv_tools = [t["name"] for t in tools if t.get("server_name") == t_name]
+                    if len(srv_tools) == 1:
+                        data["tool_name"] = srv_tools[0]
 
         return AgentDecision.model_validate(data)
 

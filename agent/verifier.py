@@ -139,10 +139,23 @@ class AnswerVerifier:
         ]
 
         # If answer contains no numerical figures, percentages, or product claims (e.g. greeting/help)
+        q_l = (user_query or "").lower()
+        asks_save_report = bool(
+            re.search(r'\b(save|write|export|store|create)\b.*\b(report|file|markdown|\.md|\.txt|\.json|generated_reports)\b|\bsave\s+(?:it\s+)?as\b', q_l)
+        )
+        asks_docs = bool(
+            re.search(r'\b(documentation|docs|official\s+(?:technical\s+)?doc(?:s|umentation)?|api\s+doc(?:s|umentation)?|explain\b.*\busing\b.*\bdoc|search\s+docs)\b', q_l)
+        )
+        asks_fs_read_or_list = bool(
+            re.search(r'\b(list|show|read|open|inspect)\b.*\b(files|reports|\.md|\.txt|\.json|generated_reports)\b', q_l)
+        )
         if not extracted_nums and not extracted_pcts and not mentioned_products:
             is_specific_data_query = bool(
                 target_product
-                or (user_query and any(w in user_query.lower() for w in ["total revenue", "profit margin", "rank all", "compare", "growth"]))
+                or asks_save_report
+                or asks_docs
+                or asks_fs_read_or_list
+                or (user_query and any(w in q_l for w in ["total revenue", "profit margin", "rank all", "compare", "growth"]))
             )
             if not is_specific_data_query:
                 return VerificationResult(
@@ -199,7 +212,7 @@ class AnswerVerifier:
 
         # Extract product rankings and complete order from raw observations if present
         for obs in evidence.raw_observations:
-            t_name = obs.get("tool_name")
+            t_name = str(obs.get("base_tool_name") or obs.get("tool_name") or "").split("__", 1)[-1]
             res = obs.get("tool_result", {})
             if t_name == "calculate_metrics":
                 if res.get("top_product"):
@@ -661,6 +674,59 @@ class AnswerVerifier:
             elif mentioned_products:
                 verified_claims.append(f"Correctly referenced subject product(s): {mentioned_products}")
 
+        # Multi-MCP verification checks (documentation & filesystem actions)
+        has_sales_evidence = any(
+            f.fact_type in {
+                "top_product", "lowest_product", "product_revenue", "percentage_growth",
+                "total_revenue", "order_count", "product_zero_records", "period_a_revenue",
+                "period_b_revenue", "absolute_change",
+            }
+            for f in evidence.facts
+        )
+        doc_facts = [f for f in evidence.facts if f.fact_type == "documentation_retrieved"]
+        file_written_facts = [f for f in evidence.facts if f.fact_type == "file_written"]
+        fs_other_facts = [f for f in evidence.facts if f.fact_type in {"files_listed", "file_read"}]
+        ext_facts = [f for f in evidence.facts if f.fact_type == "external_tool_result"]
+
+        if asks_docs:
+            if doc_facts:
+                doc_tools = sorted({f.source_tool for f in doc_facts})
+                verified_claims.append(f"Verified technical documentation retrieved via {doc_tools}.")
+            else:
+                missing_evidence.append(
+                    "Query requested technical documentation, but no Documentation MCP tool observation exists."
+                )
+        elif doc_facts:
+            doc_tools = sorted({f.source_tool for f in doc_facts})
+            verified_claims.append(f"Retrieved supporting documentation via {doc_tools}.")
+
+        if asks_save_report:
+            if file_written_facts:
+                saved_paths = [f.string_value or f.subject for f in file_written_facts]
+                verified_claims.append(f"Verified report saved via Filesystem MCP: {saved_paths}.")
+            else:
+                missing_evidence.append(
+                    "Query requested saving a report, but no Filesystem MCP write_file execution succeeded."
+                )
+        elif file_written_facts:
+            saved_paths = [f.string_value or f.subject for f in file_written_facts]
+            verified_claims.append(f"Saved file via Filesystem MCP: {saved_paths}.")
+
+        if fs_other_facts:
+            fs_tools = sorted({f.source_tool for f in fs_other_facts})
+            verified_claims.append(f"Verified filesystem read/list operation via {fs_tools}.")
+
+        if ext_facts:
+            ext_tools = sorted({f.source_tool for f in ext_facts})
+            verified_claims.append(f"Verified external MCP tool execution: {ext_tools}.")
+
+        # Harvest numbers appearing verbatim in retrieved documentation or filesystem content
+        doc_or_file_texts = " ".join(
+            [str(f.details.get("raw_text", "") or f.string_value or "") for f in doc_facts + ext_facts]
+            + [str(f.string_value or "") for f in fs_other_facts]
+        )
+        doc_observed_nums: Set[float] = set(cls._extract_numbers(doc_or_file_texts)) if doc_or_file_texts.strip() else set()
+
         # Check period consistency
         months = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
         evidence_periods_str = " ".join([f.subject.lower() for f in evidence.facts] + [str(obs).lower() for obs in evidence.raw_observations])
@@ -708,6 +774,8 @@ class AnswerVerifier:
                             recalc_found = True
                             break
                 if not recalc_found:
+                    if doc_facts and not has_sales_evidence:
+                        continue
                     unsupported_claims.append(f"Percentage {pct}% is not substantiated by any tool observation.")
 
         # 5. Check Numeric Claims against Ground Truth
@@ -727,7 +795,14 @@ class AnswerVerifier:
                     matched = True
                     break
 
+            if not matched and any(abs(rounded_num - round(dn, 2)) <= 0.01 for dn in doc_observed_nums):
+                verified_claims.append(f"Verified numerical figure {num:g} appears in retrieved documentation/file observation.")
+                matched = True
+
             if not matched:
+                # For pure documentation explanations without sales data claims, avoid false rejections on illustrative technical numbers
+                if doc_facts and not has_sales_evidence and not mentioned_products:
+                    continue
                 unsupported_claims.append(
                     f"Number {num:,.2f} does not match any revenue, order count, or difference in evidence."
                 )
